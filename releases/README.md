@@ -15,6 +15,11 @@ Each archive contains the browser, installer, uninstaller, README, changelog, li
 
 ## Current release
 
+### 2026.12.0
+
+- [Linux archive](2026.12.0/Linux/Warpnix-Navigator-2026.12.0-Linux.zip)
+- [BSD archive](2026.12.0/BSD/Warpnix-Navigator-2026.12.0-BSD.zip)
+
 ### 2026.11.0
 
 - [Linux archive](2026.11.0/Linux/Warpnix-Navigator-2026.11.0-Linux.zip)

@@ -2,7 +2,7 @@
 
 > The very first step in the war against Chrome and Edge.
 
-![Latest release](https://img.shields.io/badge/release-2026.11.0-2ea44f)
+![Latest release](https://img.shields.io/badge/release-2026.12.0-2ea44f)
 ![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)
 ![Platform: Linux + BSD](https://img.shields.io/badge/platform-Linux%20%2B%20BSD-lightgrey)
 ![Built with GTK3 + WebKit2GTK](https://img.shields.io/badge/UI-GTK3%20%2B%20WebKit2GTK-informational)
@@ -28,8 +28,17 @@ Warpnix Navigator is a hyper-lightweight, minimalist, deGoogled web browser buil
 ## Features
 
 ### Browsing
-- Tabbed browsing with session restore for the last closed tab.
-- Built-in bookmarks library with HTML export.
+- Tabbed browsing with middle-click close, tab context menu, and reopen-last-tab.
+- Find in page (`Ctrl+F`) with next/previous match navigation.
+- Zoom controls (`Ctrl` + `+` / `-` / `0`) and per-tab reset.
+- Downloads manager (`Ctrl+J`) with progress and file/folder actions.
+- Stop/Reload toggle while pages load (`Esc` stops).
+- Fullscreen mode (`F11`), Print / Save as PDF (`Ctrl+P`), and View Page Source (`Ctrl+U`).
+- Custom homepage setting, or keep the built-in Warpnix page.
+- Tab mute/unmute and a keyboard-shortcuts reference dialog.
+- Animated logo intro at startup (press Enter to skip).
+- Built-in bookmarks library, bookmark star (`Ctrl+D`), and HTML export.
+- Optional session restore for normal tabs.
 - A large search-engine chooser with popular, private, metasearch, AI, and specialty engines.
 - Configurable homepage with a built-in search box.
 - Built-in **Oceanic Blue** and **Forest Night** themes, plus custom color themes.
@@ -40,11 +49,15 @@ Warpnix Navigator is a hyper-lightweight, minimalist, deGoogled web browser buil
 - Optional cosmetic filtering for leftover ad placeholders.
 - Editable custom blocklist in Settings.
 - Pop-up blocking.
+- HTTPS-only mode (optional).
+- Fire Button / Clear Browsing Data dialog (history, cookies/site data, saved session, optional bookmarks).
+- Private windows using an ephemeral WebKit context (no saved browsing history).
 - Automatic denial of camera, microphone, and geolocation requests.
 
 ### Migration and setup
 - Migration Wizard for Firefox, LibreWolf, Waterfox, Chrome, Chromium, Brave, Edge, Vivaldi, and Opera.
 - Netscape-format bookmarks HTML import for any other browser.
+- Lightweight userscripts/userstyles manager (`.js`/`.css`, local file or URL). Not full Firefox/Safari WebExtension API support.
 - Graphical installer that adds a command-line launcher, application-menu entry, and icon when `logo.png` is available.
 - GUI uninstaller that preserves your settings and history.
 
@@ -63,8 +76,8 @@ Warpnix Navigator supports **Linux** and **BSD** (FreeBSD, OpenBSD, NetBSD, and 
 
 Prebuilt archives are kept in the [`releases/`](releases/) folder:
 
-- Linux: [`releases/2026.11.0/Linux/Warpnix-Navigator-2026.11.0-Linux.zip`](releases/2026.11.0/Linux/Warpnix-Navigator-2026.11.0-Linux.zip)
-- BSD: [`releases/2026.11.0/BSD/Warpnix-Navigator-2026.11.0-BSD.zip`](releases/2026.11.0/BSD/Warpnix-Navigator-2026.11.0-BSD.zip)
+- Linux: [`releases/2026.12.0/Linux/Warpnix-Navigator-2026.12.0-Linux.zip`](releases/2026.12.0/Linux/Warpnix-Navigator-2026.12.0-Linux.zip)
+- BSD: [`releases/2026.12.0/BSD/Warpnix-Navigator-2026.12.0-BSD.zip`](releases/2026.12.0/BSD/Warpnix-Navigator-2026.12.0-BSD.zip)
 
 ### Requirements
 
@@ -158,8 +171,20 @@ The uninstaller removes the browser files, launcher, menu entry, and icon. Your 
 | `Ctrl` + `L` | Focus and select the address bar |
 | `Ctrl` + `T` | Open a new tab |
 | `Ctrl` + `W` | Close the active tab |
-| `Ctrl` + `R` | Reload the page |
+| `Ctrl` + `R` | Reload the page (or stop while loading) |
 | `Ctrl` + `Shift` + `T` | Reopen the most recently closed tab |
+| `Ctrl` + `F` | Find in page |
+| `Ctrl` + `D` | Bookmark or unbookmark the current page |
+| `Ctrl` + `J` | Open Downloads |
+| `Ctrl` + `P` | Print or save the page as PDF |
+| `Ctrl` + `U` | View page source |
+| `Ctrl` + `+` / `Ctrl` + `-` | Zoom in / out |
+| `Ctrl` + `0` | Reset zoom |
+| `Ctrl` + `Shift` + `M` | Mute or unmute the current tab |
+| `Ctrl` + `Shift` + `Delete` | Fire Button — clear browsing data |
+| `Ctrl` + `Shift` + `N` | Open a private window |
+| `F11` | Toggle fullscreen |
+| `Esc` | Stop loading or close the find bar |
 | `Alt` + `T` | Open a new tab |
 | `Alt` + `W` | Close the active tab |
 | `Alt` + `R` | Reload the page |
@@ -170,9 +195,9 @@ The uninstaller removes the browser files, launcher, menu entry, and icon. Your 
 
 ## Release Notes
 
-**Latest release: 2026.11.0. Added bookmarks, an ad blocker, and a migration wizard.**
+**Latest release: 2026.12.0. Final beta: added find in page, downloads, session restore, privacy tools, custom homepage, fullscreen, print, page source, and userscripts/styles.**
 
-### 2026.11.0
+### 2026.12.0
 
 - Added the built-in ad and tracker blocker with cosmetic filtering, pop-up blocking, and an editable custom blocklist.
 - Added the Migration Wizard for Firefox-based and Chromium-based browsers, plus bookmarks HTML import.
@@ -181,6 +206,8 @@ The uninstaller removes the browser files, launcher, menu entry, and icon. Your 
 - Added BSD support for FreeBSD, OpenBSD, NetBSD, and DragonFly BSD.
 - Added downloadable Linux and BSD release archives.
 - Added a scrollable Settings window.
+- Added a custom homepage setting, fullscreen mode, print/save-as-PDF, and page-source viewer.
+- Added a Stop/Reload toggle, tab mute, per-tab reset zoom, and a keyboard-shortcuts reference.
 - Added the GUI uninstaller with confirmation; settings and history are preserved.
 - Added the Haiku-style page-load error screen with a retry link.
 - Added Oceanic Blue and Forest Night themes.

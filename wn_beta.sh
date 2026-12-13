@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Warpnix Navigator 2026.11.0
+# Warpnix Navigator 2026.12.0
 
 python3 - <<'EOF'
 
@@ -17,6 +17,7 @@ import sqlite3
 import tempfile
 import hashlib
 import platform
+import math
 import gi
 
 from urllib.parse import quote_plus, urlparse
@@ -25,6 +26,23 @@ gi.require_version('Gtk', '3.0')
 gi.require_version('WebKit2', '4.1')
 
 from gi.repository import Gtk, WebKit2, Gdk, GLib
+try:
+    from gi.repository import GdkPixbuf
+except Exception:
+    GdkPixbuf = None
+
+try:
+    import cairo
+except Exception:
+    cairo = None
+
+try:
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Pango, PangoCairo
+except Exception:
+    Pango = None
+    PangoCairo = None
 
 if '__file__' in locals():
     script_path = os.path.abspath(__file__)
@@ -62,7 +80,7 @@ def get_user_agent_platform():
 
     return f"X11; {PLATFORM_NAME} {machine}"
 
-# Warpnix Navigator 2026.11.0 configuration
+# Warpnix Navigator 2026.12.0 configuration
 config_dir = os.path.join(
     os.path.expanduser("~"),
     ".config",
@@ -71,6 +89,9 @@ config_dir = os.path.join(
 config_file = os.path.join(config_dir, "settings.json")
 history_file = os.path.join(config_dir, "history.json")
 bookmarks_file = os.path.join(config_dir, "bookmarks.json")
+session_file = os.path.join(config_dir, "session.json")
+addons_file = os.path.join(config_dir, "addons.json")
+downloads_dir = os.path.join(os.path.expanduser("~"), "Downloads")
 
 def ensure_config_dir():
     try:
@@ -97,17 +118,29 @@ def save_json_file(path, data):
     except Exception:
         return False
 
+DEFAULT_PREFERENCES = {
+    "search_engine": "Qwant",
+    "homepage": "warpnix",
+    "theme_mode": "dark",
+    "adblock_enabled": True,
+    "adblock_cosmetic": True,
+    "block_popups": True,
+    "restore_session": False,
+    "https_only": False,
+    "hardware_acceleration_policy": "default",
+    "smooth_scrolling": True,
+    "enable_media_source": True,
+    "homepage_url": ""
+}
+
 app_preferences = load_json_file(
     config_file,
-    {
-        "search_engine": "Qwant",
-        "homepage": "warpnix",
-        "theme_mode": "dark",
-        "adblock_enabled": True,
-        "adblock_cosmetic": True,
-        "block_popups": True
-    }
+    DEFAULT_PREFERENCES.copy()
 )
+
+for pref_key, pref_value in DEFAULT_PREFERENCES.items():
+    if pref_key not in app_preferences:
+        app_preferences[pref_key] = pref_value
 
 search_engine_groups = {
     "Popular": [
@@ -587,6 +620,70 @@ def compile_adblock_filter():
 
     return compiled_adblock_filter
 
+def _addon_wrapped_content(addon):
+    content = addon.get("content") or ""
+    pattern = (addon.get("match") or "*").strip()
+    if not pattern or pattern in ("*", "<all_urls>"):
+        return content
+    # Basic URL-match guard for scripts. CSS is injected globally for simplicity.
+    if addon.get("type") == "css":
+        return content
+    escaped = json.dumps(pattern)
+    return f"""
+(() => {{
+  try {{
+    const pattern = {escaped};
+    const url = String(location.href || "");
+    const escaped = pattern.replace(/[.+?^${{}}()|[\\]\\\\]/g, "\\\\$&").replace(/\\*/g, ".*");
+    const re = new RegExp("^" + escaped + "$");
+    if (!(pattern === "*" || url.includes(pattern) || re.test(url))) return;
+  }} catch (e) {{
+    return;
+  }}
+{content}
+}})();
+"""
+
+
+def apply_user_addons_to_manager(manager):
+    for addon in addons:
+        if not addon.get("enabled", True):
+            continue
+        content = _addon_wrapped_content(addon)
+        if not content.strip():
+            continue
+        try:
+            if addon.get("type") == "css":
+                sheet = WebKit2.UserStyleSheet(
+                    content,
+                    WebKit2.UserContentInjectedFrames.ALL_FRAMES,
+                    WebKit2.UserStyleLevel.USER,
+                    None,
+                    None
+                )
+                manager.add_style_sheet(sheet)
+            else:
+                injected = (
+                    WebKit2.UserScriptInjectionTime.START
+                    if addon.get("injection") == "document-start"
+                    else WebKit2.UserScriptInjectionTime.END
+                )
+                script = WebKit2.UserScript(
+                    content,
+                    WebKit2.UserContentInjectedFrames.ALL_FRAMES,
+                    injected,
+                    None,
+                    None
+                )
+                manager.add_script(script)
+        except Exception:
+            continue
+
+
+def reload_addons():
+    apply_adblock_to_all_tabs()
+
+
 def apply_adblock_to_webview(browser):
     try:
         manager = browser.get_user_content_manager()
@@ -603,31 +700,36 @@ def apply_adblock_to_webview(browser):
     except Exception:
         pass
 
-    if not adblock_is_enabled():
-        return
+    try:
+        manager.remove_all_scripts()
+    except Exception:
+        pass
 
-    if compiled_adblock_filter is not None:
-        try:
-            manager.add_filter(
-                compiled_adblock_filter
-            )
-        except Exception:
-            pass
+    if adblock_is_enabled():
+        if compiled_adblock_filter is not None:
+            try:
+                manager.add_filter(
+                    compiled_adblock_filter
+                )
+            except Exception:
+                pass
 
-    if (
-        app_preferences.get(
-            "adblock_cosmetic",
-            True
-        )
-        and
-        adblock_style_sheet is not None
-    ):
-        try:
-            manager.add_style_sheet(
-                adblock_style_sheet
+        if (
+            app_preferences.get(
+                "adblock_cosmetic",
+                True
             )
-        except Exception:
-            pass
+            and
+            adblock_style_sheet is not None
+        ):
+            try:
+                manager.add_style_sheet(
+                    adblock_style_sheet
+                )
+            except Exception:
+                pass
+
+    apply_user_addons_to_manager(manager)
 
 def apply_adblock_to_all_tabs():
     for browser in list(browser_to_tab.keys()):
@@ -782,6 +884,11 @@ if os.path.exists(logo_path):
     except Exception:
         pass
 
+    try:
+        Gtk.Window.set_default_icon_from_file(logo_path)
+    except Exception:
+        pass
+
 current_theme = {
     "name": "Default Dark",
     "version": 1,
@@ -919,11 +1026,17 @@ def get_homepage_html():
     border = get_theme_color("border")
     secondary = get_theme_color("secondary")
 
-    logo_html = (
-        f'<img src="{logo_data_uri}" alt="Warpnix Logo">'
-        if logo_data_uri
-        else '<h1>Warpnix Navigator</h1>'
-    )
+    logo_src = logo_data_uri
+    if not logo_src and os.path.exists(logo_path):
+        logo_src = "file://" + logo_path
+
+    if logo_src:
+        logo_html = f'''
+            <img class="home-logo" src="{logo_src}" alt="Warpnix Navigator logo">
+            <div class="home-title">Warpnix Navigator</div>
+        '''
+    else:
+        logo_html = '<h1>Warpnix Navigator</h1>'
 
     search_url = search_engines.get(
         app_preferences.get("search_engine", "Qwant"),
@@ -982,18 +1095,21 @@ def get_homepage_html():
             letter-spacing: -0.5px;
         }}
 
-        img {{
-            max-width: 450px;
-            width: 100%;
-
+        .home-logo {{
+            max-width: 280px;
+            width: min(70vw, 280px);
             height: auto;
-
-            margin-bottom: 30px;
-
+            margin: 0 auto 18px auto;
             display: block;
+            filter: drop-shadow(0 8px 24px rgba(0,0,0,0.25));
+        }}
 
-            margin-left: auto;
-            margin-right: auto;
+        .home-title {{
+            font-size: 28px;
+            font-weight: 600;
+            margin-bottom: 28px;
+            letter-spacing: -0.5px;
+            color: {foreground};
         }}
 
         form {{
@@ -1092,6 +1208,17 @@ def get_homepage_html():
 </html>
 """
 
+
+def quit_navigator(*_args):
+    try:
+        save_session_state()
+    except Exception:
+        pass
+    try:
+        Gtk.main_quit()
+    except Exception:
+        pass
+
 window = Gtk.Window(
     title="Warpnix Navigator"
 )
@@ -1101,9 +1228,15 @@ window.set_default_size(
     800
 )
 
+if os.path.exists(logo_path):
+    try:
+        window.set_icon_from_file(logo_path)
+    except Exception:
+        pass
+
 window.connect(
     "destroy",
-    Gtk.main_quit
+    lambda *_: quit_navigator()
 )
 
 main_layout = Gtk.Box(
@@ -1150,6 +1283,21 @@ btn_new_tab = Gtk.Button.new_from_icon_name(
     "list-add",
     Gtk.IconSize.BUTTON
 )
+
+btn_bookmark = Gtk.Button.new_from_icon_name(
+    "starred-symbolic",
+    Gtk.IconSize.BUTTON
+)
+btn_bookmark.set_tooltip_text("Bookmark this page (Ctrl+D)")
+
+btn_downloads = Gtk.Button.new_from_icon_name(
+    "folder-download-symbolic",
+    Gtk.IconSize.BUTTON
+)
+btn_downloads.set_tooltip_text("Downloads")
+
+btn_fire = Gtk.Button(label="🔥")
+btn_fire.set_tooltip_text("Fire Button — clear browsing data")
 
 btn_settings = Gtk.Button(
     label="⚙ Settings"
@@ -1208,7 +1356,28 @@ top_panel.pack_start(
 )
 
 top_panel.pack_start(
+    btn_bookmark,
+    False,
+    False,
+    0
+)
+
+top_panel.pack_start(
     btn_new_tab,
+    False,
+    False,
+    0
+)
+
+top_panel.pack_start(
+    btn_downloads,
+    False,
+    False,
+    0
+)
+
+top_panel.pack_start(
+    btn_fire,
     False,
     False,
     0
@@ -1241,9 +1410,42 @@ main_layout.pack_start(
     0
 )
 
+find_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+find_bar.set_property("margin", 6)
+find_entry = Gtk.SearchEntry()
+find_entry.set_placeholder_text("Find in page...")
+find_entry.set_hexpand(True)
+find_prev = Gtk.Button.new_from_icon_name("go-up-symbolic", Gtk.IconSize.BUTTON)
+find_next = Gtk.Button.new_from_icon_name("go-down-symbolic", Gtk.IconSize.BUTTON)
+find_close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
+find_label = Gtk.Label(label="")
+find_label.set_xalign(0)
+find_bar.pack_start(Gtk.Label(label="Find:"), False, False, 0)
+find_bar.pack_start(find_entry, True, True, 0)
+find_bar.pack_start(find_prev, False, False, 0)
+find_bar.pack_start(find_next, False, False, 0)
+find_bar.pack_start(find_label, False, False, 0)
+find_bar.pack_start(find_close, False, False, 0)
+main_layout.pack_end(find_bar, False, False, 0)
+
+find_entry.connect("changed", lambda *_: find_in_page(True))
+find_entry.connect("activate", lambda *_: find_in_page(True))
+find_next.connect("clicked", lambda *_: find_in_page(True))
+find_prev.connect("clicked", lambda *_: find_in_page(False))
+find_close.connect("clicked", lambda *_: hide_find_bar())
+find_bar.set_no_show_all(True)
+find_bar.hide()
+
 browser_to_tab = {}
 
 closed_tabs = []
+downloads = []
+download_window = None
+find_bar = None
+find_entry = None
+find_label = None
+private_windows = []
+
 history_entries = load_json_file(history_file, [])
 if not isinstance(history_entries, list):
     history_entries = []
@@ -1252,12 +1454,232 @@ bookmarks = load_json_file(bookmarks_file, [])
 if not isinstance(bookmarks, list):
     bookmarks = []
 
+addons = load_json_file(addons_file, [])
+if not isinstance(addons, list):
+    addons = []
+
+
+def persist_addons():
+    save_json_file(addons_file, addons[-200:])
+
+
+def _addon_id():
+    return hashlib.sha1(
+        f"{time.time()}-{os.urandom(8)}".encode("utf-8")
+    ).hexdigest()[:16]
+
+
+def normalize_addon(raw):
+    addon = dict(raw) if isinstance(raw, dict) else {}
+    addon_type = str(addon.get("type", "js")).lower()
+    if addon_type not in ("js", "css"):
+        addon_type = "js"
+    injection = str(addon.get("injection", "document-end"))
+    if injection not in ("document-start", "document-end"):
+        injection = "document-end"
+    return {
+        "id": str(addon.get("id") or _addon_id()),
+        "name": str(addon.get("name") or "Unnamed add-on"),
+        "type": addon_type,
+        "enabled": bool(addon.get("enabled", True)),
+        "content": str(addon.get("content") or ""),
+        "source": str(addon.get("source") or ""),
+        "match": str(addon.get("match") or "*"),
+        "injection": injection,
+        "created": int(addon.get("created") or time.time())
+    }
+
+
+addons = [normalize_addon(item) for item in addons]
+
+
+def addon_matches_uri(addon, uri):
+    pattern = (addon.get("match") or "*").strip()
+    if not pattern or pattern == "*" or pattern == "<all_urls>":
+        return True
+    if not uri:
+        return False
+    # Simple matching: "*" wildcard, otherwise substring/host match.
+    if "*" in pattern:
+        regex = "^" + re.escape(pattern).replace(r"\*", ".*") + "$"
+        try:
+            return re.search(regex, uri) is not None
+        except re.error:
+            return pattern.replace("*", "") in uri
+    return pattern in uri
+
+
+def install_addon_from_text(name, content, source="", addon_type=None):
+    lower_name = (name or source or "").lower()
+    if addon_type not in ("js", "css"):
+        addon_type = "css" if lower_name.endswith(".css") else "js"
+    addon = normalize_addon({
+        "name": name or os.path.basename(source) or "Unnamed add-on",
+        "type": addon_type,
+        "enabled": True,
+        "content": content,
+        "source": source,
+        "match": "*",
+        "injection": "document-start" if addon_type == "css" else "document-end"
+    })
+    addons.append(addon)
+    persist_addons()
+    return addon
+
+
+def load_addon_from_path(path):
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        content = handle.read()
+    return install_addon_from_text(
+        os.path.basename(path),
+        content,
+        source=path
+    )
+
+
+def download_text_sync(url, timeout=15):
+    import urllib.request
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Warpnix Navigator/2026.12.0"
+        }
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        data = response.read()
+    return data.decode("utf-8", errors="replace")
+
 def persist_history():
     # Keep history compact and usable without letting it grow forever.
     save_json_file(history_file, history_entries[-500:])
 
 def persist_bookmarks():
     save_json_file(bookmarks_file, bookmarks[-5000:])
+
+
+def get_open_tab_uris():
+    uris = []
+    for page_num in range(notebook.get_n_pages()):
+        scrolled = notebook.get_nth_page(page_num)
+        browser = None
+        for webview, tab in browser_to_tab.items():
+            if tab == scrolled:
+                browser = webview
+                break
+        if not browser:
+            continue
+        try:
+            uri = browser.get_uri() or ""
+        except Exception:
+            uri = ""
+        if uri and not uri.startswith("file://") and uri != "about:blank":
+            uris.append(uri)
+    return uris
+
+
+def save_session_state():
+    if not app_preferences.get("restore_session"):
+        return
+    state = {
+        "uris": get_open_tab_uris(),
+        "saved_at": int(time.time())
+    }
+    save_json_file(session_file, state)
+
+
+def clear_session_state():
+    try:
+        if os.path.exists(session_file):
+            os.remove(session_file)
+    except Exception:
+        pass
+
+
+def restore_session_tabs():
+    state = load_json_file(session_file, {})
+    uris = state.get("uris") if isinstance(state, dict) else None
+    if not isinstance(uris, list):
+        return
+    seen = set()
+    for uri in uris:
+        if not isinstance(uri, str):
+            continue
+        uri = uri.strip()
+        if not uri or uri in seen:
+            continue
+        if not uri.startswith(("http://", "https://", "about:")):
+            continue
+        seen.add(uri)
+        create_new_tab(uri)
+
+
+
+def is_bookmarked(uri):
+    return any(b.get("uri") == uri for b in bookmarks)
+
+
+def remove_bookmark_by_uri(uri):
+    global bookmarks
+    before = len(bookmarks)
+    bookmarks = [b for b in bookmarks if b.get("uri") != uri]
+    if len(bookmarks) != before:
+        persist_bookmarks()
+        return True
+    return False
+
+
+def bookmark_current_page(_button=None):
+    browser = get_current_browser()
+    if not browser:
+        return
+    uri = browser.get_uri() or ""
+    if not uri or uri.startswith("file://") or uri == "about:blank":
+        return
+    if is_bookmarked(uri):
+        remove_bookmark_by_uri(uri)
+        show_toast("Bookmark removed")
+        return
+
+    title = browser.get_title() or uri
+    dialog = Gtk.Dialog(
+        title="Add Bookmark",
+        transient_for=window,
+        flags=0
+    )
+    dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    dialog.add_button("Save", Gtk.ResponseType.OK)
+    box = dialog.get_content_area()
+    box.set_spacing(8)
+    box.set_border_width(10)
+    box.pack_start(Gtk.Label(label="Name:"), False, False, 0)
+    name_entry = Gtk.Entry()
+    name_entry.set_text(title)
+    box.pack_start(name_entry, False, False, 0)
+    box.pack_start(Gtk.Label(label="URL:"), False, False, 0)
+    url_label = Gtk.Label(label=uri)
+    url_label.set_xalign(0)
+    url_label.set_line_wrap(True)
+    url_label.set_selectable(True)
+    box.pack_start(url_label, False, False, 0)
+    dialog.show_all()
+    response = dialog.run()
+    name = name_entry.get_text().strip() or title
+    dialog.destroy()
+    if response == Gtk.ResponseType.OK:
+        add_bookmark_entry(name, uri)
+        persist_bookmarks()
+        show_toast("Bookmark added")
+
+
+def show_toast(message):
+    # Lightweight non-blocking status via window title suffix; simple and no deps.
+    try:
+        original = window.get_title() or "Warpnix Navigator"
+        window.set_title(f"Warpnix Navigator — {message}")
+        GLib.timeout_add(1500, lambda: (window.set_title(original), False)[1])
+    except Exception:
+        pass
+
 
 def add_bookmark_entry(title, uri, folder=""):
     if not uri or not uri.startswith(("http://", "https://")):
@@ -1295,6 +1717,9 @@ def remember_closed_tab(browser):
 def add_history_entry(webview):
 
     if not webview:
+        return
+
+    if getattr(webview, "_private", False):
         return
 
     uri = webview.get_uri() or ""
@@ -3198,6 +3623,144 @@ def show_migration_wizard(button=None):
     refresh_source()
     assistant.show_all()
 
+def show_find_bar(_widget=None):
+    find_bar.show_all()
+    find_entry.grab_focus()
+    find_entry.select_region(0, -1)
+    update_find_count()
+
+
+def hide_find_bar(_widget=None):
+    find_bar.hide()
+    browser = get_current_browser()
+    if browser:
+        try:
+            browser.get_find_controller().search_finish()
+        except Exception:
+            pass
+    if find_label:
+        find_label.set_text("")
+
+
+def _get_find_controller(browser=None):
+    browser = browser or get_current_browser()
+    if not browser:
+        return None
+    try:
+        return browser.get_find_controller()
+    except Exception:
+        return None
+
+
+def update_find_count(controller=None, *_args):
+    if not find_label:
+        return
+    controller = controller or _get_find_controller()
+    if not controller:
+        find_label.set_text("")
+        return
+    try:
+        count = controller.count_matches()
+        if count > 0:
+            find_label.set_text(f"  {count} match(es)")
+        else:
+            text = find_entry.get_text().strip() if find_entry else ""
+            find_label.set_text("  No matches" if text else "")
+    except Exception:
+        find_label.set_text("")
+
+
+def find_in_page(forward=True):
+    controller = _get_find_controller()
+    if not controller or not find_entry:
+        return
+    text = find_entry.get_text()
+    if not text:
+        try:
+            controller.search_finish()
+        except Exception:
+            pass
+        find_label.set_text("")
+        return
+
+    options = WebKit2.FindOptions.CASE_INSENSITIVE | WebKit2.FindOptions.WRAP_AROUND
+    if not forward:
+        options |= WebKit2.FindOptions.BACKWARDS
+
+    try:
+        controller.search(text, options, 0)
+    except Exception:
+        try:
+            controller.search(text, options, 1000)
+        except Exception:
+            return
+    update_find_count(controller)
+
+
+def adjust_zoom(delta):
+    browser = get_current_browser()
+    if not browser:
+        return
+    try:
+        level = browser.get_zoom_level()
+    except Exception:
+        level = 1.0
+    level = max(0.3, min(5.0, level + delta))
+    try:
+        browser.set_zoom_level(level)
+    except Exception:
+        pass
+
+
+def reset_zoom():
+    browser = get_current_browser()
+    if not browser:
+        return
+    try:
+        browser.set_zoom_level(1.0)
+    except Exception:
+        pass
+
+
+def copy_current_url(_button=None):
+    browser = get_current_browser()
+    if not browser:
+        return
+    uri = browser.get_uri() or ""
+    if not uri:
+        return
+    clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    clipboard.set_text(uri, -1)
+    clipboard.store()
+    show_toast("Link copied")
+
+
+def show_site_info(_button=None):
+    browser = get_current_browser()
+    if not browser:
+        return
+    uri = browser.get_uri() or "about:blank"
+    title = browser.get_title() or "Untitled"
+    parsed = urlparse(uri)
+    scheme = parsed.scheme or "(none)"
+    host = parsed.netloc or "(local)"
+    is_https = scheme == "https"
+    security = "Secure (HTTPS)" if is_https else ("Not secure (HTTP)" if scheme == "http" else "Internal/local page")
+    dialog = Gtk.MessageDialog(
+        transient_for=window,
+        modal=True,
+        message_type=Gtk.MessageType.INFO,
+        buttons=Gtk.ButtonsType.OK,
+        text="Page Info"
+    )
+    dialog.format_secondary_text(
+        f"Title: {title}\nURL: {uri}\nHost: {host}\nScheme: {scheme}\nSecurity: {security}\n\n"
+        "Warpnix Navigator denies camera, microphone, and geolocation requests by default."
+    )
+    dialog.run()
+    dialog.destroy()
+
+
 def get_current_browser():
 
     page_num = notebook.get_current_page()
@@ -3256,7 +3819,7 @@ def close_tab(
     )
 
     if notebook.get_n_pages() == 0:
-        Gtk.main_quit()
+        quit_navigator()
 
 def get_tab_label_widget(
     scrolled_window
@@ -3486,27 +4049,216 @@ Dawn may find the way
     return True
 
 
-def create_new_tab(
-    url=None
-):
+def _format_bytes(num):
+    try:
+        num = float(num)
+    except Exception:
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if num < 1024 or unit == "TB":
+            if unit == "B":
+                return f"{int(num)} {unit}"
+            return f"{num:.1f} {unit}"
+        num /= 1024
+    return f"{num:.1f} TB"
 
-    settings = WebKit2.Settings()
 
-    settings.set_enable_html5_local_storage(
-        True
+def _unique_download_path(directory, filename):
+    base = os.path.basename(filename or "download")
+    if not base:
+        base = "download"
+    target = os.path.join(directory, base)
+    if not os.path.exists(target):
+        return target
+    root, ext = os.path.splitext(base)
+    for i in range(1, 10000):
+        candidate = os.path.join(directory, f"{root} ({i}){ext}")
+        if not os.path.exists(candidate):
+            return candidate
+    return os.path.join(directory, f"{root}-{int(time.time())}{ext}")
+
+
+def show_downloads_window(_button=None):
+    global download_window
+    if download_window and download_window.get_visible():
+        download_window.present()
+        refresh_downloads_window()
+        return
+
+    download_window = Gtk.Window(
+        title="Downloads",
+        transient_for=window
     )
+    download_window.set_default_size(640, 320)
 
-    settings.set_enable_2d_canvas_acceleration(
-        True
-    )
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    box.set_border_width(10)
+    download_window.add(box)
 
-    settings.set_enable_developer_extras(
-        True
-    )
+    scrolled = Gtk.ScrolledWindow()
+    scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+    box.pack_start(scrolled, True, True, 0)
 
-    settings.set_allow_file_access_from_file_urls(
-        True
-    )
+    listbox = Gtk.ListBox()
+    listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+    scrolled.add(listbox)
+    download_window._listbox = listbox
+
+    button_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    box.pack_start(button_row, False, False, 0)
+
+    open_folder = Gtk.Button(label="Open Downloads Folder")
+    open_folder.connect("clicked", lambda *_: open_path(downloads_dir))
+    button_row.pack_start(open_folder, False, False, 0)
+
+    clear_button = Gtk.Button(label="Clear Finished")
+    def clear_finished(_btn):
+        global downloads
+        downloads = [d for d in downloads if d.get("status") in ("in-progress", "starting")]
+        refresh_downloads_window()
+    clear_button.connect("clicked", clear_finished)
+    button_row.pack_start(clear_button, False, False, 0)
+
+    close_button = Gtk.Button(label="Close")
+    close_button.connect("clicked", lambda *_: download_window.hide())
+    button_row.pack_end(close_button, False, False, 0)
+
+    download_window.connect("delete-event", lambda w, e: (w.hide(), True)[1])
+    refresh_downloads_window()
+    download_window.show_all()
+
+
+def refresh_downloads_window():
+    if not download_window or not hasattr(download_window, "_listbox"):
+        return
+    listbox = download_window._listbox
+    for child in listbox.get_children():
+        listbox.remove(child)
+
+    if not downloads:
+        row = Gtk.ListBoxRow()
+        row.add(Gtk.Label(label="No downloads yet."))
+        listbox.add(row)
+        listbox.show_all()
+        return
+
+    for item in reversed(downloads[-100:]):
+        row = Gtk.ListBoxRow()
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        vbox.set_border_width(6)
+        row.add(vbox)
+
+        name = item.get("name") or "download"
+        status = item.get("status") or "unknown"
+        received = item.get("received", 0)
+        total = item.get("total", 0)
+        if total > 0:
+            detail = f"{status} — {_format_bytes(received)} / {_format_bytes(total)}"
+        else:
+            detail = f"{status} — {_format_bytes(received)}"
+        label = Gtk.Label(label=f"{name}\n{detail}")
+        label.set_xalign(0)
+        label.set_line_wrap(True)
+        vbox.pack_start(label, False, False, 0)
+
+        progress = Gtk.ProgressBar()
+        fraction = 0.0
+        if total > 0:
+            fraction = max(0.0, min(1.0, received / total))
+        elif status == "completed":
+            fraction = 1.0
+        progress.set_fraction(fraction)
+        vbox.pack_start(progress, False, False, 0)
+
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        vbox.pack_start(actions, False, False, 0)
+        path = item.get("path")
+        if path and os.path.exists(path):
+            open_file_btn = Gtk.Button(label="Open File")
+            open_file_btn.connect("clicked", lambda _b, p=path: open_path(p))
+            actions.pack_start(open_file_btn, False, False, 0)
+        if path:
+            open_dir_btn = Gtk.Button(label="Show Folder")
+            folder = os.path.dirname(path)
+            open_dir_btn.connect("clicked", lambda _b, p=folder: open_path(p))
+            actions.pack_start(open_dir_btn, False, False, 0)
+
+        listbox.add(row)
+
+    listbox.show_all()
+
+
+def open_path(path):
+    if not path:
+        return
+    try:
+        if sys.platform.startswith("linux") or sys.platform.startswith(("freebsd", "openbsd", "netbsd", "dragonfly")):
+            launcher = shutil.which("xdg-open") or shutil.which("gio")
+            if launcher and os.path.basename(launcher) == "gio":
+                subprocess.Popen([launcher, "open", path])
+            elif launcher:
+                subprocess.Popen([launcher, path])
+            else:
+                subprocess.Popen(["python3", "-m", "webbrowser", path])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception:
+        pass
+
+
+def _webkit_download_uri(download):
+    for name in ("get_destination", "get_uri", "get_request"):
+        try:
+            obj = getattr(download, name)()
+        except Exception:
+            continue
+        if not obj:
+            continue
+        if isinstance(obj, str):
+            return obj
+        try:
+            return obj.get_uri()
+        except Exception:
+            pass
+    return ""
+
+
+def apply_webkit_settings(settings):
+    settings.set_enable_html5_local_storage(True)
+    settings.set_enable_2d_canvas_acceleration(True)
+    settings.set_enable_developer_extras(True)
+    settings.set_allow_file_access_from_file_urls(True)
+    try:
+        settings.set_enable_smooth_scrolling(
+            bool(app_preferences.get("smooth_scrolling", True))
+        )
+    except Exception:
+        pass
+    try:
+        settings.set_enable_media_source(
+            bool(app_preferences.get("enable_media_source", True))
+        )
+    except Exception:
+        pass
+
+    policy = str(app_preferences.get("hardware_acceleration_policy", "default")).lower()
+    try:
+        if policy == "always":
+            settings.set_hardware_acceleration_policy(
+                WebKit2.HardwareAccelerationPolicy.ALWAYS
+            )
+        elif policy == "never":
+            settings.set_hardware_acceleration_policy(
+                WebKit2.HardwareAccelerationPolicy.NEVER
+            )
+        else:
+            settings.set_hardware_acceleration_policy(
+                WebKit2.HardwareAccelerationPolicy.ON_DEMAND
+            )
+    except Exception:
+        pass
 
     settings.set_user_agent(
         "Mozilla/5.0 "
@@ -3515,6 +4267,122 @@ def create_new_tab(
         "Chrome/120.0.0.0 "
         "Safari/537.36"
     )
+
+
+def on_download_started(_context, download):
+    try:
+        request = download.get_request()
+        uri = request.get_uri() if request else ""
+    except Exception:
+        uri = ""
+
+    suggested = os.path.basename(urlparse(uri).path) or "download"
+    try:
+        suggested = download.get_suggested_filename() or suggested
+    except Exception:
+        pass
+
+    target_dir = downloads_dir if os.path.isdir(downloads_dir) else os.path.expanduser("~")
+    target_path = _unique_download_path(target_dir, suggested)
+
+    item = {
+        "name": suggested,
+        "uri": uri,
+        "path": target_path,
+        "received": 0,
+        "total": 0,
+        "status": "starting",
+        "download": download,
+    }
+    downloads.append(item)
+
+    def set_destination(path):
+        try:
+            download.set_destination("file://" + path)
+            return True
+        except Exception:
+            try:
+                download.set_destination(path)
+                return True
+            except Exception:
+                return False
+
+    # Some WebKit versions emit decide-destination; handle both.
+    decided = {"value": False}
+
+    def decide_destination(_download, suggested_filename):
+        name = suggested_filename or suggested
+        path = _unique_download_path(target_dir, name)
+        item["name"] = name
+        item["path"] = path
+        decided["value"] = True
+        set_destination(path)
+        return True
+
+    try:
+        download.connect("decide-destination", decide_destination)
+    except Exception:
+        pass
+
+    if not decided["value"]:
+        set_destination(target_path)
+
+    def update_progress(_download, *_args):
+        try:
+            item["received"] = int(download.get_received_data_length())
+        except Exception:
+            pass
+        try:
+            # get_response() may expose content length; fallback to estimate.
+            response = download.get_response()
+            item["total"] = int(response.get_content_length()) if response else 0
+        except Exception:
+            try:
+                progress = download.get_estimated_progress()
+                if progress and item["received"]:
+                    item["total"] = int(item["received"] / max(progress, 0.001))
+            except Exception:
+                pass
+        item["status"] = "in-progress"
+        refresh_downloads_window()
+
+    def finished(_download):
+        item["status"] = "completed"
+        try:
+            item["received"] = int(download.get_received_data_length())
+        except Exception:
+            pass
+        refresh_downloads_window()
+
+    def failed(_download, error):
+        msg = str(error)
+        if "cancel" in msg.lower():
+            item["status"] = "cancelled"
+        else:
+            item["status"] = "failed"
+        item["error"] = msg
+        refresh_downloads_window()
+
+    for signal_name, handler in (
+        ("received-data", update_progress),
+        ("notify::estimated-progress", update_progress),
+        ("finished", finished),
+        ("failed", failed),
+    ):
+        try:
+            download.connect(signal_name, handler)
+        except Exception:
+            pass
+
+    refresh_downloads_window()
+    show_downloads_window()
+
+def create_new_tab(
+    url=None
+):
+
+    settings = WebKit2.Settings()
+    apply_webkit_settings(settings)
 
     context = (
         WebKit2.WebContext.get_default()
@@ -3577,6 +4445,53 @@ def create_new_tab(
         "load-failed",
         on_webview_load_failed
     )
+
+    def on_decide_policy(webview, decision, decision_type):
+        try:
+            if decision_type == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+                nav = decision.get_navigation_action()
+                request = nav.get_request()
+                uri = request.get_uri() if request else ""
+                if (
+                    app_preferences.get("https_only")
+                    and uri.startswith("http://")
+                    and not uri.startswith("http://localhost")
+                    and not uri.startswith("http://127.0.0.1")
+                ):
+                    https_uri = "https://" + uri[len("http://"):]
+                    decision.ignore()
+                    webview.load_uri(https_uri)
+                    return True
+            if decision_type == WebKit2.PolicyDecisionType.RESPONSE:
+                response = decision.get_response()
+                mime = response.get_mime_type() if response else ""
+                can_show = True
+                try:
+                    can_show = webview.can_show_mime_type(mime)
+                except Exception:
+                    can_show = True
+                if not can_show:
+                    try:
+                        decision.download()
+                    except Exception:
+                        pass
+                    return True
+        except Exception:
+            return False
+        return False
+
+    try:
+        browser.connect("decide-policy", on_decide_policy)
+    except Exception:
+        pass
+
+    try:
+        fc = browser.get_find_controller()
+        fc.connect("counted-matches", lambda c, n: update_find_count(c))
+        fc.connect("failed-to-find-text", lambda c: update_find_count(c))
+        fc.connect("found-text", lambda c, n: update_find_count(c))
+    except Exception:
+        pass
 
     scrolled_window = (
         Gtk.ScrolledWindow()
@@ -3643,6 +4558,42 @@ def create_new_tab(
         if event.button == 2:
             close_tab(None, scrolled_window)
             return True
+        if event.button == 3:
+            menu = Gtk.Menu()
+            item_reload = Gtk.MenuItem(label="Reload tab")
+            item_duplicate = Gtk.MenuItem(label="Duplicate tab")
+            try:
+                muted = bool(browser.get_is_muted())
+            except Exception:
+                muted = False
+            item_mute = Gtk.MenuItem(label="Unmute tab" if muted else "Mute tab")
+            item_reset_zoom = Gtk.MenuItem(label="Reset zoom")
+            item_close_others = Gtk.MenuItem(label="Close other tabs")
+            item_close = Gtk.MenuItem(label="Close tab")
+            item_reload.connect("activate", lambda *_: browser.reload())
+            item_duplicate.connect("activate", lambda *_: create_new_tab(browser.get_uri() or ""))
+            def toggle_mute(*_):
+                try:
+                    browser.set_is_muted(not bool(browser.get_is_muted()))
+                except Exception:
+                    pass
+            item_mute.connect("activate", toggle_mute)
+            item_reset_zoom.connect("activate", lambda *_: (
+                browser.set_zoom_level(1.0)
+                if hasattr(browser, "set_zoom_level")
+                else None
+            ))
+            def close_others(*_):
+                for wv, tab in list(browser_to_tab.items()):
+                    if tab != scrolled_window:
+                        close_tab(None, tab)
+            item_close_others.connect("activate", close_others)
+            item_close.connect("activate", lambda *_: close_tab(None, scrolled_window))
+            for item in (item_reload, item_duplicate, item_mute, item_reset_zoom, item_close_others, item_close):
+                menu.append(item)
+            menu.show_all()
+            menu.popup_at_pointer(event)
+            return True
         return False
 
     tab_header.add_events(
@@ -3704,6 +4655,18 @@ def create_new_tab(
         deny_permission
     )
 
+    def on_loading_changed(webview, *_args):
+        if get_current_browser() == webview:
+            update_reload_button(webview)
+
+    try:
+        browser.connect(
+            "notify::is-loading",
+            on_loading_changed
+        )
+    except Exception:
+        pass
+
     if url:
 
         browser.load_uri(
@@ -3721,6 +4684,8 @@ def create_new_tab(
         tab_index
     )
 
+    update_reload_button(browser)
+
     return browser
 
 def go_home(button=None):
@@ -3728,10 +4693,7 @@ def go_home(button=None):
     if not browser:
         return
 
-    browser.load_html(
-        get_homepage_html(),
-        f"file://{current_dir}/"
-    )
+    load_home_in(browser)
 
 def reopen_closed_tab(button=None):
     if not closed_tabs:
@@ -3788,6 +4750,13 @@ def on_reload_clicked(
     if not browser:
         return
 
+    try:
+        if browser.is_loading():
+            browser.stop_loading()
+            return
+    except Exception:
+        pass
+
     uri = (
         browser.get_uri()
         or
@@ -3802,10 +4771,7 @@ def on_reload_clicked(
         uri.startswith("file://")
     ):
 
-        browser.load_html(
-            get_homepage_html(),
-            f"file://{current_dir}/"
-        )
+        load_home_in(browser)
 
     else:
 
@@ -3833,10 +4799,7 @@ def on_url_submitted(
         not url
     ):
 
-        browser.load_html(
-            get_homepage_html(),
-            f"file://{current_dir}/"
-        )
+        load_home_in(browser)
 
         return
 
@@ -3896,6 +4859,10 @@ def on_tab_switched(
     if browser:
 
         update_browser_state(
+            browser
+        )
+
+        update_reload_button(
             browser
         )
 
@@ -4228,7 +5195,6 @@ settings_window = None
 
 def show_about(button=None):
     about_text = (
-        "Warpnix Navigator 2026.11.0\n"
         "A lightweight, privacy-focused browser\n\n"
         "Built with Python, Bash, GTK3, and WebKit2GTK.\n"
         "Platform: " + PLATFORM_NAME + "\n"
@@ -4236,36 +5202,34 @@ def show_about(button=None):
         "Part of the Warpnix open-source software family."
     )
 
-    zenity = shutil.which("zenity")
-    if zenity:
-        try:
-            subprocess.run(
-                [
-                    zenity,
-                    "--info",
-                    "--title=About Warpnix Navigator",
-                    "--width=420",
-                    "--text=" + about_text
-                ],
-                check=False
-            )
-            return
-        except OSError:
-            pass
+    try:
+        dialog = Gtk.AboutDialog(transient_for=window, modal=True)
+        dialog.set_program_name("Warpnix Navigator")
+        dialog.set_version("2026.12.0")
+        dialog.set_comments(about_text)
+        dialog.set_website("https://github.com/Warpnix/Warpnix-Navigator")
+        dialog.set_website_label("Warpnix Navigator on GitHub")
+        dialog.set_license_type(Gtk.License.GPL_3_0)
+        if os.path.exists(logo_path):
+            try:
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(logo_path, 160, 160, True)
+                dialog.set_logo(pixbuf)
+            except Exception:
+                pass
+        dialog.run()
+        dialog.destroy()
+        return
+    except Exception:
+        pass
 
     fallback = Gtk.MessageDialog(
         transient_for=window,
         modal=True,
         message_type=Gtk.MessageType.INFO,
         buttons=Gtk.ButtonsType.OK,
-        text="Warpnix Navigator 2026.11.0"
+        text="Warpnix Navigator 2026.12.0"
     )
-    fallback.format_secondary_text(
-        "A lightweight, privacy-focused browser\n"
-        "Built with Python, Bash, GTK3, and WebKit2GTK.\n"
-        "Platform: " + PLATFORM_NAME + "\n"
-        "Part of the Warpnix open-source software family."
-    )
+    fallback.format_secondary_text(about_text)
     fallback.run()
     fallback.destroy()
 
@@ -4275,7 +5239,7 @@ def show_media_performance(button=None):
     """Display read-only media and graphics diagnostics."""
 
     lines = [
-        "Warpnix Navigator 2026.11.0 — Media & Performance",
+        "Warpnix Navigator 2026.12.0 — Media & Performance",
         "=" * 52,
         "",
         "WEBKITGTK",
@@ -4598,6 +5562,534 @@ def show_search_engine_chooser(parent, on_selected):
     chooser.connect("key-press-event", on_key_press)
     chooser.show_all()
     filter_entry.grab_focus()
+
+
+def get_home_url():
+    """Return the user's custom homepage URL, or None for the built-in page."""
+    home = str(app_preferences.get("homepage_url") or "").strip()
+    if not home:
+        return None
+    if home.startswith(("http://", "https://", "file://")):
+        return home
+    if "." in home and " " not in home:
+        return "https://" + home
+    return None
+
+
+def load_home_in(browser):
+    if not browser:
+        return
+    home_url = get_home_url()
+    if home_url:
+        browser.load_uri(home_url)
+    else:
+        browser.load_html(
+            get_homepage_html(),
+            f"file://{current_dir}/"
+        )
+
+
+def set_homepage_to_current(_button=None):
+    browser = get_current_browser()
+    if not browser:
+        return
+    uri = (browser.get_uri() or "").strip()
+    if not uri.startswith(("http://", "https://")):
+        show_toast("Open a website first")
+        return
+    app_preferences["homepage_url"] = uri
+    save_preferences()
+    show_toast("Homepage set")
+
+
+def clear_homepage_url(_button=None):
+    app_preferences["homepage_url"] = ""
+    save_preferences()
+    show_toast("Homepage reset to built-in page")
+
+
+def is_window_fullscreen():
+    try:
+        return bool(
+            window.get_window().get_state() & Gdk.WindowState.FULLSCREEN
+        )
+    except Exception:
+        return False
+
+
+def toggle_fullscreen(_button=None):
+    try:
+        if is_window_fullscreen():
+            window.unfullscreen()
+            show_toast("Exited fullscreen")
+        else:
+            window.fullscreen()
+            show_toast("Fullscreen — press F11 to exit")
+    except Exception:
+        pass
+
+
+def update_reload_button(browser=None):
+    browser = browser or get_current_browser()
+    loading = False
+    if browser:
+        try:
+            loading = bool(browser.is_loading())
+        except Exception:
+            loading = False
+    try:
+        if loading:
+            btn_reload.set_image(
+                Gtk.Image.new_from_icon_name(
+                    "process-stop-symbolic",
+                    Gtk.IconSize.BUTTON
+                )
+            )
+            btn_reload.set_tooltip_text("Stop loading (Esc)")
+        else:
+            btn_reload.set_image(
+                Gtk.Image.new_from_icon_name(
+                    "view-refresh",
+                    Gtk.IconSize.BUTTON
+                )
+            )
+            btn_reload.set_tooltip_text("Reload (Ctrl+R)")
+    except Exception:
+        pass
+
+
+def print_current_page(_button=None):
+    browser = get_current_browser()
+    if not browser:
+        return
+    try:
+        operation = WebKit2.PrintOperation.new(browser)
+        operation.run_dialog(window)
+    except Exception as error:
+        dialog = Gtk.MessageDialog(
+            transient_for=window,
+            modal=True,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.OK,
+            text="Printing is unavailable"
+        )
+        dialog.format_secondary_text(
+            "This WebKit build could not start a print job.\n" + str(error)
+        )
+        dialog.run()
+        dialog.destroy()
+
+
+def _show_source_window(source, uri=""):
+    source_window = Gtk.Window(
+        title="Page Source — Warpnix Navigator",
+        transient_for=window
+    )
+    source_window.set_default_size(900, 650)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    source_window.add(box)
+
+    header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    header.set_border_width(6)
+    box.pack_start(header, False, False, 0)
+
+    label = Gtk.Label(label=uri or "Current page source")
+    label.set_xalign(0)
+    label.set_ellipsize(3)
+    label.set_hexpand(True)
+    header.pack_start(label, True, True, 0)
+
+    copy_button = Gtk.Button(label="Copy Source")
+    def copy_source(_b):
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(source, -1)
+        clipboard.store()
+        show_toast("Source copied")
+    copy_button.connect("clicked", copy_source)
+    header.pack_end(copy_button, False, False, 0)
+
+    scroller = Gtk.ScrolledWindow()
+    scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+    box.pack_start(scroller, True, True, 0)
+
+    view = Gtk.TextView()
+    view.set_editable(False)
+    view.set_monospace(True)
+    view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+    view.get_buffer().set_text(source)
+    scroller.add(view)
+
+    source_window.show_all()
+
+
+def view_page_source(_button=None):
+    browser = get_current_browser()
+    if not browser:
+        return
+    uri = browser.get_uri() or ""
+
+    def on_source(webview, result, user_data):
+        try:
+            js_result = webview.run_javascript_finish(result)
+            value = js_result.get_js_value()
+            source = value.to_string()
+        except Exception as error:
+            source = "Could not read page source:\n" + str(error)
+        _show_source_window(source, uri)
+
+    try:
+        browser.run_javascript(
+            "document.documentElement ? document.documentElement.outerHTML : ''",
+            None,
+            on_source,
+            None
+        )
+    except Exception as error:
+        _show_source_window(
+            "Could not read page source:\n" + str(error),
+            uri
+        )
+
+
+def show_shortcuts_help(_button=None):
+    rows = [
+        ("Ctrl+L", "Focus the address bar"),
+        ("Ctrl+T", "New tab"),
+        ("Ctrl+Shift+T", "Reopen last closed tab"),
+        ("Ctrl+W", "Close current tab"),
+        ("Ctrl+Tab", "Next tab"),
+        ("Ctrl+Shift+Tab", "Previous tab"),
+        ("Ctrl+R / F5", "Reload page"),
+        ("Esc", "Stop loading / close find bar"),
+        ("Ctrl+F", "Find in page"),
+        ("Ctrl+D", "Bookmark / unbookmark page"),
+        ("Ctrl+J", "Downloads"),
+        ("Ctrl+P", "Print or save as PDF"),
+        ("Ctrl+U", "View page source"),
+        ("Ctrl++ / Ctrl+-", "Zoom in / out"),
+        ("Ctrl+0", "Reset zoom"),
+        ("Ctrl+Shift+Delete", "Fire Button — clear browsing data"),
+        ("Ctrl+Shift+N", "New private window"),
+        ("Ctrl+Shift+M", "Mute / unmute current tab"),
+        ("F11", "Toggle fullscreen"),
+        ("Alt+Left / Alt+Right", "Back / forward"),
+    ]
+
+    dialog = Gtk.Dialog(
+        title="Keyboard Shortcuts",
+        transient_for=window,
+        flags=0
+    )
+    dialog.add_button("Close", Gtk.ResponseType.CLOSE)
+    dialog.set_default_size(520, 520)
+
+    content = dialog.get_content_area()
+    content.set_border_width(10)
+
+    title = Gtk.Label()
+    title.set_markup("<big><b>⌨ Warpnix Navigator shortcuts</b></big>")
+    title.set_xalign(0)
+    content.pack_start(title, False, False, 0)
+
+    grid = Gtk.Grid()
+    grid.set_column_spacing(18)
+    grid.set_row_spacing(6)
+    grid.set_margin_top(10)
+    content.pack_start(grid, True, True, 0)
+
+    for row_index, (keys, description) in enumerate(rows):
+        key_label = Gtk.Label()
+        key_label.set_markup("<b>" + GLib.markup_escape_text(keys) + "</b>")
+        key_label.set_xalign(0)
+        desc_label = Gtk.Label(label=description)
+        desc_label.set_xalign(0)
+        desc_label.set_line_wrap(True)
+        grid.attach(key_label, 0, row_index, 1, 1)
+        grid.attach(desc_label, 1, row_index, 1, 1)
+
+    dialog.show_all()
+    dialog.run()
+    dialog.destroy()
+
+
+def toggle_mute_current_tab(_button=None):
+    browser = get_current_browser()
+    if not browser:
+        return
+    try:
+        muted = bool(browser.get_is_muted())
+        browser.set_is_muted(not muted)
+        show_toast("Tab unmuted" if muted else "Tab muted")
+    except Exception:
+        pass
+
+
+def apply_settings_to_all_webviews():
+    for browser in list(browser_to_tab.keys()):
+        try:
+            apply_webkit_settings(browser.get_settings())
+        except Exception:
+            pass
+
+
+def clear_website_data(on_done=None):
+    try:
+        manager = WebKit2.WebsiteDataManager.get_default()
+    except Exception:
+        manager = None
+    if manager is None:
+        if on_done:
+            on_done(False, "Website data manager unavailable.")
+        return
+
+    types = 0
+    for name in (
+        "COOKIES",
+        "DISK_CACHE",
+        "MEMORY_CACHE",
+        "OFFLINE_APPLICATION_CACHE",
+        "SESSION_STORAGE",
+        "LOCAL_STORAGE",
+        "INDEXEDDB_DATABASES",
+        "WEBSQL_DATABASES",
+    ):
+        if hasattr(WebKit2.WebsiteDataTypes, name):
+            types |= getattr(WebKit2.WebsiteDataTypes, name)
+    if types == 0:
+        types = WebKit2.WebsiteDataTypes.ALL
+
+    def callback(_manager, result, _user_data):
+        ok = True
+        error = None
+        try:
+            manager.clear_finish(result)
+        except Exception as e:
+            ok = False
+            error = str(e)
+        if on_done:
+            on_done(ok, error)
+
+    try:
+        manager.clear(types, 0, None, callback, None)
+    except TypeError:
+        try:
+            manager.clear(types, 0, None, callback)
+        except Exception as e:
+            if on_done:
+                on_done(False, str(e))
+    except Exception as e:
+        if on_done:
+            on_done(False, str(e))
+
+
+def show_clear_data_dialog(parent=None):
+    dialog = Gtk.Dialog(
+        title="Clear Browsing Data",
+        transient_for=parent or window,
+        flags=0
+    )
+    dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    dialog.add_button("Clear Selected", Gtk.ResponseType.OK)
+    box = dialog.get_content_area()
+    box.set_border_width(10)
+    box.set_spacing(6)
+
+    history_check = Gtk.CheckButton(label="Browsing history")
+    history_check.set_active(True)
+    cookies_check = Gtk.CheckButton(label="Cookies and site/cache data")
+    cookies_check.set_active(True)
+    session_check = Gtk.CheckButton(label="Saved session tabs")
+    session_check.set_active(True)
+    bookmarks_check = Gtk.CheckButton(label="Bookmarks (dangerous)")
+    bookmarks_check.set_active(False)
+
+    for widget in (history_check, cookies_check, session_check, bookmarks_check):
+        box.pack_start(widget, False, False, 0)
+
+    note = Gtk.Label(label="Closed tabs are always cleared. Website data clearing may require WebKit support.")
+    note.set_xalign(0)
+    note.set_line_wrap(True)
+    box.pack_start(note, False, False, 6)
+    dialog.show_all()
+    response = dialog.run()
+    do_history = history_check.get_active()
+    do_cookies = cookies_check.get_active()
+    do_session = session_check.get_active()
+    do_bookmarks = bookmarks_check.get_active()
+    dialog.destroy()
+    if response != Gtk.ResponseType.OK:
+        return
+
+    if do_history:
+        history_entries.clear()
+        persist_history()
+    if do_bookmarks:
+        bookmarks.clear()
+        persist_bookmarks()
+    if do_session:
+        clear_session_state()
+    closed_tabs.clear()
+
+    def after(ok, error):
+        if ok:
+            show_toast("Browsing data cleared")
+        else:
+            show_toast("Some data could not be cleared")
+
+    if do_cookies:
+        clear_website_data(after)
+    else:
+        show_toast("Browsing data cleared")
+
+
+def show_addons_manager(parent=None):
+    manager = Gtk.Window(title="User Scripts & Styles", transient_for=parent or window)
+    manager.set_default_size(760, 520)
+    manager.set_border_width(10)
+
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    manager.add(outer)
+
+    info = Gtk.Label(
+        label=(
+            "Install simple userscripts (.user.js/.js) or userstyles (.css). "
+            "These run via WebKit user content injection. Full Firefox/Safari WebExtensions APIs are not supported."
+        )
+    )
+    info.set_xalign(0)
+    info.set_line_wrap(True)
+    outer.pack_start(info, False, False, 0)
+
+    scrolled = Gtk.ScrolledWindow()
+    scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+    outer.pack_start(scrolled, True, True, 0)
+
+    listbox = Gtk.ListBox()
+    listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+    scrolled.add(listbox)
+
+    def refresh():
+        for child in listbox.get_children():
+            listbox.remove(child)
+        if not addons:
+            row = Gtk.ListBoxRow()
+            row.add(Gtk.Label(label="No add-ons installed yet."))
+            listbox.add(row)
+            listbox.show_all()
+            return
+        for addon in addons:
+            row = Gtk.ListBoxRow()
+            row.addon_id = addon.get("id")
+            h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            h.set_border_width(6)
+            row.add(h)
+            check = Gtk.CheckButton()
+            check.set_active(bool(addon.get("enabled", True)))
+            def on_toggle(btn, aid=addon.get("id")):
+                for a in addons:
+                    if a.get("id") == aid:
+                        a["enabled"] = bool(btn.get_active())
+                        persist_addons()
+                        reload_addons()
+                        break
+            check.connect("toggled", on_toggle)
+            h.pack_start(check, False, False, 0)
+
+            text = f"{addon.get('name', 'Unnamed')}  [{addon.get('type')}]"
+            sub = f"{text}\nMatch: {addon.get('match','*')}  Injection: {addon.get('injection')}  Source: {addon.get('source') or 'local'}"
+            label = Gtk.Label(label=sub)
+            label.set_xalign(0)
+            label.set_line_wrap(True)
+            h.pack_start(label, True, True, 0)
+
+            remove_btn = Gtk.Button(label="Remove")
+            def on_remove(_btn, aid=addon.get("id")):
+                global addons
+                addons = [a for a in addons if a.get("id") != aid]
+                persist_addons()
+                reload_addons()
+                refresh()
+            remove_btn.connect("clicked", on_remove)
+            h.pack_end(remove_btn, False, False, 0)
+            listbox.add(row)
+        listbox.show_all()
+
+    actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    outer.pack_start(actions, False, False, 0)
+
+    def install_from_file(_btn):
+        chooser = Gtk.FileChooserDialog(
+            title="Install User Script or Style",
+            transient_for=manager,
+            action=Gtk.FileChooserAction.OPEN
+        )
+        chooser.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        chooser.add_button("Install", Gtk.ResponseType.OK)
+        filt = Gtk.FileFilter()
+        filt.set_name("Scripts and styles (*.js, *.user.js, *.css)")
+        filt.add_pattern("*.js")
+        filt.add_pattern("*.css")
+        chooser.add_filter(filt)
+        response = chooser.run()
+        path = chooser.get_filename()
+        chooser.destroy()
+        if response != Gtk.ResponseType.OK or not path:
+            return
+        try:
+            load_addon_from_path(path)
+            reload_addons()
+            refresh()
+        except Exception as e:
+            err = Gtk.MessageDialog(transient_for=manager, modal=True, message_type=Gtk.MessageType.ERROR,
+                                    buttons=Gtk.ButtonsType.OK, text="Could not install add-on")
+            err.format_secondary_text(str(e))
+            err.run()
+            err.destroy()
+
+    def install_from_url(_btn):
+        dialog = Gtk.Dialog(title="Install from URL", transient_for=manager, flags=0)
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Install", Gtk.ResponseType.OK)
+        box = dialog.get_content_area()
+        box.set_border_width(10)
+        box.set_spacing(6)
+        box.pack_start(Gtk.Label(label="Script/style URL (https://...):"), False, False, 0)
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("https://example.com/script.user.js")
+        box.pack_start(entry, False, False, 0)
+        dialog.show_all()
+        response = dialog.run()
+        url = entry.get_text().strip()
+        dialog.destroy()
+        if response != Gtk.ResponseType.OK or not url:
+            return
+        try:
+            content = download_text_sync(url)
+            name = os.path.basename(urlparse(url).path) or "downloaded-addon"
+            install_addon_from_text(name, content, source=url)
+            reload_addons()
+            refresh()
+        except Exception as e:
+            err = Gtk.MessageDialog(transient_for=manager, modal=True, message_type=Gtk.MessageType.ERROR,
+                                    buttons=Gtk.ButtonsType.OK, text="Could not install add-on")
+            err.format_secondary_text(str(e))
+            err.run()
+            err.destroy()
+
+    install_file_btn = Gtk.Button(label="Install from File...")
+    install_file_btn.connect("clicked", install_from_file)
+    actions.pack_start(install_file_btn, False, False, 0)
+
+    install_url_btn = Gtk.Button(label="Install from URL...")
+    install_url_btn.connect("clicked", install_from_url)
+    actions.pack_start(install_url_btn, False, False, 0)
+
+    close_btn = Gtk.Button(label="Close")
+    close_btn.connect("clicked", lambda *_: manager.destroy())
+    actions.pack_end(close_btn, False, False, 0)
+
+    refresh()
+    manager.show_all()
 
 
 def show_settings(
@@ -5066,6 +6558,107 @@ def show_settings(
         )
     )
 
+    separator_home = Gtk.Separator(
+        orientation=Gtk.Orientation.HORIZONTAL
+    )
+    settings_layout.pack_start(
+        separator_home,
+        False,
+        False,
+        8
+    )
+
+    home_label = Gtk.Label()
+    home_label.set_markup("<b>🏠 Homepage</b>")
+    home_label.set_xalign(0)
+    settings_layout.pack_start(
+        home_label,
+        False,
+        False,
+        0
+    )
+
+    home_entry = Gtk.Entry()
+    home_entry.set_placeholder_text(
+        "Built-in Warpnix page (default)"
+    )
+    home_entry.set_text(
+        str(app_preferences.get("homepage_url") or "")
+    )
+    home_entry.set_hexpand(True)
+    settings_layout.pack_start(
+        home_entry,
+        False,
+        False,
+        0
+    )
+
+    home_row = Gtk.Box(
+        orientation=Gtk.Orientation.HORIZONTAL,
+        spacing=8
+    )
+    settings_layout.pack_start(
+        home_row,
+        False,
+        False,
+        0
+    )
+
+    def save_homepage(_button=None):
+        value = home_entry.get_text().strip()
+        app_preferences["homepage_url"] = value
+        save_preferences()
+        show_toast(
+            "Homepage saved"
+            if value
+            else "Homepage reset to built-in page"
+        )
+
+    save_home_button = Gtk.Button(label="Save")
+    save_home_button.connect("clicked", save_homepage)
+    home_entry.connect("activate", save_homepage)
+    home_row.pack_end(
+        save_home_button,
+        False,
+        False,
+        0
+    )
+
+    def use_current_as_homepage(_button=None):
+        browser = get_current_browser()
+        uri = (browser.get_uri() if browser else "") or ""
+        if uri.startswith(("http://", "https://")):
+            home_entry.set_text(uri)
+            app_preferences["homepage_url"] = uri
+            save_preferences()
+            show_toast("Homepage set to current page")
+        else:
+            show_toast("Open a website first")
+
+    def reset_homepage(_button=None):
+        home_entry.set_text("")
+        app_preferences["homepage_url"] = ""
+        save_preferences()
+        show_toast("Homepage reset to built-in page")
+
+    use_current_button = Gtk.Button(label="Use Current Page")
+    use_current_button.connect("clicked", use_current_as_homepage)
+    home_row.pack_start(
+        use_current_button,
+        True,
+        True,
+        0
+    )
+
+    reset_home_button = Gtk.Button(label="Use Built-in Page")
+    reset_home_button.connect("clicked", reset_homepage)
+    home_row.pack_start(
+        reset_home_button,
+        True,
+        True,
+        0
+    )
+
     separator_adblock = Gtk.Separator(
         orientation=Gtk.Orientation.HORIZONTAL
     )
@@ -5353,27 +6946,144 @@ def show_settings(
         8
     )
 
+    separator3 = Gtk.Separator(
+        orientation=Gtk.Orientation.HORIZONTAL
+    )
+    settings_layout.pack_start(separator3, False, False, 8)
+
+    privacy_label = Gtk.Label()
+    privacy_label.set_markup("<b>🔒 Privacy &amp; Data</b>")
+    privacy_label.set_xalign(0)
+    settings_layout.pack_start(privacy_label, False, False, 0)
+
+    https_only_check = Gtk.CheckButton(label="HTTPS-only mode (upgrade http:// pages)")
+    https_only_check.set_active(bool(app_preferences.get("https_only", False)))
+    def on_https_only_toggle(btn):
+        app_preferences["https_only"] = bool(btn.get_active())
+        save_preferences()
+    https_only_check.connect("toggled", on_https_only_toggle)
+    settings_layout.pack_start(https_only_check, False, False, 0)
+
+    restore_session_check = Gtk.CheckButton(label="Restore tabs from last session on startup")
+    restore_session_check.set_active(bool(app_preferences.get("restore_session", False)))
+    def on_restore_session_toggle(btn):
+        app_preferences["restore_session"] = bool(btn.get_active())
+        save_preferences()
+        if not app_preferences["restore_session"]:
+            clear_session_state()
+    restore_session_check.connect("toggled", on_restore_session_toggle)
+    settings_layout.pack_start(restore_session_check, False, False, 0)
+
+    private_window_button = Gtk.Button(label="🕶  Open Private Window")
+    private_window_button.connect("clicked", lambda _b: open_private_window())
+    settings_layout.pack_start(private_window_button, False, False, 0)
+
+    clear_data_button = Gtk.Button(label="🧹  Clear Browsing Data...")
+    clear_data_button.connect("clicked", lambda _b: show_clear_data_dialog(settings_window))
+    settings_layout.pack_start(clear_data_button, False, False, 0)
+
+    separator4 = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+    settings_layout.pack_start(separator4, False, False, 8)
+
+    tools_label = Gtk.Label()
+    tools_label.set_markup("<b>🧰 Tools</b>")
+    tools_label.set_xalign(0)
+    settings_layout.pack_start(tools_label, False, False, 0)
+
+    downloads_button = Gtk.Button(label="⬇  Downloads")
+    downloads_button.connect("clicked", lambda _b: show_downloads_window())
+    settings_layout.pack_start(downloads_button, False, False, 0)
+
+    print_button = Gtk.Button(label="🖨  Print / Save as PDF...")
+    print_button.connect("clicked", lambda _b: print_current_page())
+    settings_layout.pack_start(print_button, False, False, 0)
+
+    source_button = Gtk.Button(label="📄  View Page Source")
+    source_button.connect("clicked", lambda _b: view_page_source())
+    settings_layout.pack_start(source_button, False, False, 0)
+
+    mute_button = Gtk.Button(label="🔇  Mute / Unmute Current Tab")
+    mute_button.connect("clicked", lambda _b: toggle_mute_current_tab())
+    settings_layout.pack_start(mute_button, False, False, 0)
+
+    shortcuts_button = Gtk.Button(label="⌨  Keyboard Shortcuts")
+    shortcuts_button.connect("clicked", lambda _b: show_shortcuts_help())
+    settings_layout.pack_start(shortcuts_button, False, False, 0)
+
+    addons_button = Gtk.Button(label="🧩  User Scripts & Styles...")
+    addons_button.connect("clicked", lambda _b: show_addons_manager(settings_window))
+    settings_layout.pack_start(addons_button, False, False, 0)
+
+    site_info_button = Gtk.Button(label="ℹ  Page Info / Security")
+    site_info_button.connect("clicked", lambda _b: show_site_info())
+    settings_layout.pack_start(site_info_button, False, False, 0)
+
+    copy_link_button = Gtk.Button(label="🔗  Copy Current Page Link")
+    copy_link_button.connect("clicked", lambda _b: copy_current_url())
+    settings_layout.pack_start(copy_link_button, False, False, 0)
+
+    separator5 = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+    settings_layout.pack_start(separator5, False, False, 8)
+
+    perf_label = Gtk.Label()
+    perf_label.set_markup("<b>⚡ Performance</b>")
+    perf_label.set_xalign(0)
+    settings_layout.pack_start(perf_label, False, False, 0)
+
+    smooth_scroll_check = Gtk.CheckButton(label="Smooth scrolling")
+    smooth_scroll_check.set_active(bool(app_preferences.get("smooth_scrolling", True)))
+    def on_smooth_toggle(btn):
+        app_preferences["smooth_scrolling"] = bool(btn.get_active())
+        save_preferences()
+        apply_settings_to_all_webviews()
+    smooth_scroll_check.connect("toggled", on_smooth_toggle)
+    settings_layout.pack_start(smooth_scroll_check, False, False, 0)
+
+    media_source_check = Gtk.CheckButton(label="Enable Media Source (MSE)")
+    media_source_check.set_active(bool(app_preferences.get("enable_media_source", True)))
+    def on_mse_toggle(btn):
+        app_preferences["enable_media_source"] = bool(btn.get_active())
+        save_preferences()
+        apply_settings_to_all_webviews()
+    media_source_check.connect("toggled", on_mse_toggle)
+    settings_layout.pack_start(media_source_check, False, False, 0)
+
+    hw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    hw_label = Gtk.Label(label="Hardware acceleration:")
+    hw_label.set_xalign(0)
+    hw_row.pack_start(hw_label, False, False, 0)
+    hw_combo = Gtk.ComboBoxText()
+    for value, label in [("default", "Default (on demand)"), ("always", "Always on"), ("never", "Always off")]:
+        hw_combo.append(value, label)
+    hw_combo.set_active_id(str(app_preferences.get("hardware_acceleration_policy", "default")))
+    def on_hw_changed(combo):
+        app_preferences["hardware_acceleration_policy"] = combo.get_active_id() or "default"
+        save_preferences()
+        apply_settings_to_all_webviews()
+    hw_combo.connect("changed", on_hw_changed)
+    hw_row.pack_start(hw_combo, True, True, 0)
+    settings_layout.pack_start(hw_row, False, False, 0)
+
+    perf_note = Gtk.Label(
+        label="Performance changes apply to new tabs. Some options may also affect existing tabs."
+    )
+    perf_note.set_xalign(0)
+    perf_note.set_line_wrap(True)
+    settings_layout.pack_start(perf_note, False, False, 0)
+
+    separator6 = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+    settings_layout.pack_start(separator6, False, False, 8)
+
     wip_label = Gtk.Label(
         label=(
-            "2026.11.0 settings: ad blocking, migration, search engine, "
-            "themes, bookmarks, history, and appearance."
+            "2026.12.0 final beta: find in page, zoom, downloads, Fire Button, session restore, "
+            "private windows, custom homepage, fullscreen, print, page source, tab mute, "
+            "shortcuts help, HTTPS-only mode, and userscripts/styles."
         )
     )
-
-    wip_label.set_xalign(
-        0
-    )
-
-    wip_label.set_line_wrap(
-        True
-    )
-
-    settings_layout.pack_start(
-        wip_label,
-        False,
-        False,
-        0
-    )
+    wip_label.set_xalign(0)
+    wip_label.set_line_wrap(True)
+    settings_layout.pack_start(wip_label, False, False, 0)
 
     close_app_button = Gtk.Button(
         label="❌  Close Warpnix Navigator"
@@ -5382,7 +7092,7 @@ def show_settings(
     close_app_button.connect(
         "clicked",
         lambda b:
-            Gtk.main_quit()
+            quit_navigator()
     )
 
     settings_layout.pack_end(
@@ -5408,6 +7118,390 @@ def show_settings(
     )
 
     settings_window.show_all()
+
+# ---------------------------------------------------------------------------
+# Startup splash / intro animation
+# ---------------------------------------------------------------------------
+
+def _splash_rgba(value, alpha=1.0):
+    value = (value or "#ffffff").strip().lstrip("#")
+    if len(value) == 3:
+        value = "".join(ch * 2 for ch in value)
+    try:
+        return (
+            int(value[0:2], 16) / 255.0,
+            int(value[2:4], 16) / 255.0,
+            int(value[4:6], 16) / 255.0,
+            alpha
+        )
+    except Exception:
+        return (1.0, 1.0, 1.0, alpha)
+
+
+def _splash_rounded_rect(cr, x, y, width, height, radius):
+    if width <= 0 or height <= 0:
+        return
+    radius = max(0.0, min(radius, height / 2.0, width / 2.0))
+    cr.new_sub_path()
+    cr.arc(x + width - radius, y + radius, radius, -math.pi / 2.0, 0)
+    cr.arc(x + width - radius, y + height - radius, radius, 0, math.pi / 2.0)
+    cr.arc(x + radius, y + height - radius, radius, math.pi / 2.0, math.pi)
+    cr.arc(x + radius, y + radius, radius, math.pi, 3.0 * math.pi / 2.0)
+    cr.close_path()
+
+
+def _splash_draw_text(cr, text, x, y, size, rgba, bold=False, center=True):
+    if Pango is None or PangoCairo is None:
+        # Fallback: plain cairo text
+        try:
+            cr.select_font_face(
+                "Sans",
+                cairo.FONT_SLANT_NORMAL,
+                cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL
+            )
+            cr.set_font_size(size)
+            ext = cr.text_extents(text)
+            cr.set_source_rgba(*rgba)
+            cr.move_to(
+                x - ext.width / 2.0 if center else x,
+                y
+            )
+            cr.show_text(text)
+        except Exception:
+            pass
+        return
+
+    try:
+        layout = PangoCairo.create_layout(cr)
+        description = Pango.FontDescription()
+        description.set_family("Sans")
+        description.set_absolute_size(size * Pango.SCALE)
+        description.set_weight(
+            Pango.Weight.BOLD if bold else Pango.Weight.NORMAL
+        )
+        layout.set_font_description(description)
+        layout.set_text(text, -1)
+        text_width, text_height = layout.get_pixel_size()
+        cr.set_source_rgba(*rgba)
+        cr.move_to(
+            x - text_width / 2.0 if center else x,
+            y - text_height / 2.0
+        )
+        PangoCairo.show_layout(cr, layout)
+    except Exception:
+        pass
+
+
+def start_startup_splash():
+    """Show the animated Warpnix intro. Returns True if it is running."""
+    if cairo is None:
+        return False
+
+    if not os.path.exists(logo_path):
+        return False
+
+    try:
+        logo_pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+            logo_path, 250, -1, True
+        )
+    except Exception:
+        return False
+
+    if logo_pb is None:
+        return False
+
+    try:
+        splash = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+    except Exception:
+        return False
+
+    splash.set_decorated(False)
+    splash.set_resizable(False)
+    splash.set_keep_above(True)
+    splash.set_skip_taskbar_hint(True)
+    splash.set_skip_pager_hint(True)
+    try:
+        splash.set_type_hint(Gdk.WindowTypeHint.SPLASH_SCREEN)
+    except Exception:
+        pass
+    splash.set_position(Gtk.WindowPosition.CENTER)
+    splash.set_default_size(760, 500)
+    try:
+        splash.set_opacity(1.0)
+    except Exception:
+        pass
+
+    area = Gtk.DrawingArea()
+    area.set_size_request(760, 500)
+    area.set_can_focus(True)
+    area.add_events(
+        Gdk.EventMask.KEY_PRESS_MASK |
+        Gdk.EventMask.BUTTON_PRESS_MASK
+    )
+    splash.add(area)
+
+    state = {
+        "start": time.monotonic(),
+        "finished": False,
+        "fading": False
+    }
+
+    background = get_theme_color("background")
+    foreground = get_theme_color("foreground")
+    secondary = get_theme_color("secondary")
+
+    particles = []
+    for index in range(90):
+        particles.append((
+            ((index * 137) % 997) / 997.0,
+            ((index * 389) % 991) / 991.0,
+            ((index * 71) % 360) * math.pi / 180.0,
+            0.6 + ((index * 53) % 7) / 7.0 * 1.9,
+            0.55 + ((index * 29) % 11) / 11.0
+        ))
+
+    def reveal_main_window():
+        try:
+            window.show_all()
+            window.present()
+        except Exception:
+            pass
+
+    def fade_out_step():
+        try:
+            opacity = splash.get_opacity()
+        except Exception:
+            opacity = 0.0
+        opacity -= 0.09
+        if opacity <= 0.02:
+            try:
+                splash.destroy()
+            except Exception:
+                pass
+            reveal_main_window()
+            return False
+        try:
+            splash.set_opacity(opacity)
+        except Exception:
+            try:
+                splash.destroy()
+            except Exception:
+                pass
+            reveal_main_window()
+            return False
+        GLib.timeout_add(16, fade_out_step)
+        return False
+
+    def finish_splash(*_args):
+        if state["finished"]:
+            return False
+        state["finished"] = True
+        if not state["fading"]:
+            state["fading"] = True
+            fade_out_step()
+        return False
+
+    def on_splash_key(_widget, event):
+        if event.keyval in (
+            Gdk.KEY_Return,
+            Gdk.KEY_KP_Enter,
+            Gdk.KEY_space,
+            Gdk.KEY_Escape
+        ):
+            finish_splash()
+            return True
+        return False
+
+    def on_splash_click(_widget, _event):
+        finish_splash()
+        return True
+
+    def on_draw(_widget, cr):
+        width = area.get_allocated_width()
+        height = area.get_allocated_height()
+        if width <= 0 or height <= 0:
+            return False
+
+        elapsed = time.monotonic() - state["start"]
+
+        # Background gradient -------------------------------------------------
+        top = _splash_rgba(background, 1.0)
+        top = (top[0] * 0.45, top[1] * 0.45, top[2] * 0.5, 1.0)
+        bottom = _splash_rgba(background, 1.0)
+        bottom = (
+            min(1.0, bottom[0] * 1.08 + 0.02),
+            min(1.0, bottom[1] * 1.08 + 0.02),
+            min(1.0, bottom[2] * 1.12 + 0.03),
+            1.0
+        )
+        gradient = cairo.LinearGradient(0, 0, 0, height)
+        gradient.add_color_stop_rgb(0.0, *top[:3])
+        gradient.add_color_stop_rgb(1.0, *bottom[:3])
+        cr.set_source(gradient)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+
+        # Twinkling particles --------------------------------------------------
+        for px, py, phase, size, speed in particles:
+            twinkle = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(elapsed * speed + phase))
+            cr.set_source_rgba(0.72, 0.86, 1.0, 0.10 + 0.35 * twinkle)
+            cr.arc(
+                px * width,
+                py * height,
+                size * (0.7 + 0.5 * twinkle),
+                0,
+                2.0 * math.pi
+            )
+            cr.fill()
+
+        center_x = width / 2.0
+        center_y = height * 0.40
+        logo_width = float(logo_pb.get_width())
+        logo_height = float(logo_pb.get_height())
+        pulse = 1.0 + 0.018 * math.sin(elapsed * 3.2)
+
+        # Soft glow ------------------------------------------------------------
+        glow_radius = max(logo_width, logo_height) * 0.95
+        glow = cairo.RadialGradient(
+            center_x, center_y, 8,
+            center_x, center_y, glow_radius
+        )
+        glow.add_color_stop_rgba(0.0, 0.25, 0.78, 1.0, 0.30)
+        glow.add_color_stop_rgba(0.55, 0.18, 0.55, 0.95, 0.10)
+        glow.add_color_stop_rgba(1.0, 0.18, 0.55, 0.95, 0.0)
+        cr.set_source(glow)
+        cr.arc(center_x, center_y, glow_radius, 0, 2.0 * math.pi)
+        cr.fill()
+
+        # Rotating orbital rings ----------------------------------------------
+        ring_radius = max(logo_width, logo_height) * 0.62 + 34
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+
+        cr.set_line_width(2.6)
+        cr.set_source_rgba(0.31, 0.82, 1.0, 0.85)
+        angle_a = elapsed * 1.5
+        cr.arc(center_x, center_y, ring_radius, angle_a, angle_a + 2.05)
+        cr.stroke()
+
+        cr.set_line_width(2.2)
+        cr.set_source_rgba(1.0, 0.55, 0.24, 0.8)
+        angle_b = -elapsed * 1.05 + math.pi
+        cr.arc(center_x, center_y, ring_radius - 10, angle_b, angle_b + 1.6)
+        cr.stroke()
+
+        # Orbiting sparks ------------------------------------------------------
+        for spark in range(3):
+            spark_angle = elapsed * 0.85 + spark * (2.0 * math.pi / 3.0)
+            spark_x = center_x + math.cos(spark_angle) * (ring_radius + 16)
+            spark_y = center_y + math.sin(spark_angle) * (ring_radius + 16)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.85)
+            cr.arc(spark_x, spark_y, 2.8, 0, 2.0 * math.pi)
+            cr.fill()
+            cr.set_source_rgba(0.31, 0.82, 1.0, 0.18)
+            cr.arc(spark_x, spark_y, 8.0, 0, 2.0 * math.pi)
+            cr.fill()
+
+        # Logo -----------------------------------------------------------------
+        cr.save()
+        cr.translate(center_x, center_y)
+        cr.scale(pulse, pulse)
+        Gdk.cairo_set_source_pixbuf(
+            cr,
+            logo_pb,
+            -logo_width / 2.0,
+            -logo_height / 2.0
+        )
+        cr.paint_with_alpha(min(1.0, elapsed / 0.55))
+        cr.restore()
+
+        # Text -----------------------------------------------------------------
+        title_y = center_y + logo_height * 0.5 * pulse + 40
+        _splash_draw_text(
+            cr,
+            "WARPNIX NAVIGATOR",
+            center_x,
+            title_y,
+            25,
+            _splash_rgba(foreground, min(1.0, max(0.0, (elapsed - 0.25) / 0.5))),
+            bold=True
+        )
+
+        subtitle_alpha = min(1.0, max(0.0, (elapsed - 0.55) / 0.5))
+        dots = "." * (1 + int(elapsed * 2.5) % 3)
+        _splash_draw_text(
+            cr,
+            "Igniting the web" + dots,
+            center_x,
+            title_y + 28,
+            12,
+            _splash_rgba(secondary, 0.9 * subtitle_alpha)
+        )
+
+        # Progress bar ---------------------------------------------------------
+        fraction = min(1.0, elapsed / 2.3)
+        bar_width = 320.0
+        bar_height = 6.0
+        bar_x = center_x - bar_width / 2.0
+        bar_y = height - 64.0
+
+        _splash_rounded_rect(cr, bar_x, bar_y, bar_width, bar_height, 3.0)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.12)
+        cr.fill()
+
+        if fraction > 0:
+            _splash_rounded_rect(
+                cr,
+                bar_x,
+                bar_y,
+                max(bar_height, bar_width * fraction),
+                bar_height,
+                3.0
+            )
+            bar_gradient = cairo.LinearGradient(
+                bar_x, bar_y, bar_x + bar_width, bar_y
+            )
+            bar_gradient.add_color_stop_rgba(0.0, 0.31, 0.82, 1.0, 0.95)
+            bar_gradient.add_color_stop_rgba(1.0, 1.0, 0.55, 0.24, 0.95)
+            cr.set_source(bar_gradient)
+            cr.fill()
+
+        _splash_draw_text(
+            cr,
+            "Press Enter to skip",
+            center_x,
+            height - 34,
+            10,
+            _splash_rgba(secondary, 0.55 * min(1.0, elapsed / 0.8))
+        )
+
+        return False
+
+    def animate():
+        if state["finished"]:
+            return False
+        area.queue_draw()
+        if time.monotonic() - state["start"] >= 2.9:
+            finish_splash()
+            return False
+        return True
+
+    area.connect("draw", on_draw)
+    splash.connect("key-press-event", on_splash_key)
+    splash.connect("button-press-event", on_splash_click)
+    area.connect("key-press-event", on_splash_key)
+    area.connect("button-press-event", on_splash_click)
+    splash.connect("destroy", lambda *_: finish_splash())
+
+    splash.show_all()
+    splash.present()
+    try:
+        area.grab_focus()
+    except Exception:
+        pass
+
+    GLib.timeout_add(16, animate)
+    return True
+
 
 btn_back.connect(
     "clicked",
@@ -5435,6 +7529,21 @@ btn_new_tab.connect(
         create_new_tab()
 )
 
+btn_bookmark.connect(
+    "clicked",
+    bookmark_current_page
+)
+
+btn_downloads.connect(
+    "clicked",
+    show_downloads_window
+)
+
+btn_fire.connect(
+    "clicked",
+    lambda _b: show_clear_data_dialog(window)
+)
+
 btn_settings.connect(
     "clicked",
     show_settings
@@ -5450,6 +7559,188 @@ notebook.connect(
     on_tab_switched
 )
 
+def open_private_window(_button=None):
+    private_window = Gtk.Window(title="Warpnix Navigator — Private Window")
+    private_window.set_default_size(1100, 750)
+    layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    private_window.add(layout)
+
+    panel = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    panel.set_property("margin", 6)
+    layout.pack_start(panel, False, False, 0)
+
+    p_back = Gtk.Button.new_from_icon_name("go-previous", Gtk.IconSize.BUTTON)
+    p_forward = Gtk.Button.new_from_icon_name("go-next", Gtk.IconSize.BUTTON)
+    p_reload = Gtk.Button.new_from_icon_name("view-refresh", Gtk.IconSize.BUTTON)
+    p_home = Gtk.Button.new_from_icon_name("go-home", Gtk.IconSize.BUTTON)
+    p_new = Gtk.Button.new_from_icon_name("list-add", Gtk.IconSize.BUTTON)
+    p_url = Gtk.Entry()
+    p_url.set_hexpand(True)
+    p_info = Gtk.Label(label="Private")
+    p_info.set_tooltip_text("Private window: history is not saved and site data uses an ephemeral context.")
+    for w in (p_back, p_forward, p_reload, p_home):
+        panel.pack_start(w, False, False, 0)
+    panel.pack_start(p_info, False, False, 4)
+    panel.pack_start(p_url, True, True, 0)
+    panel.pack_start(p_new, False, False, 0)
+
+    p_notebook = Gtk.Notebook()
+    p_notebook.set_scrollable(True)
+    layout.pack_start(p_notebook, True, True, 0)
+
+    p_map = {}
+
+    def p_current():
+        page = p_notebook.get_current_page()
+        if page == -1:
+            return None
+        scrolled = p_notebook.get_nth_page(page)
+        child = scrolled.get_child() if scrolled else None
+        if isinstance(child, Gtk.Viewport):
+            return child.get_child()
+        return child
+
+    def p_update(webview, *_args):
+        if webview != p_current():
+            return
+        uri = webview.get_uri() or "about:blank"
+        title = webview.get_title() or "Private Tab"
+        private_window.set_title(f"Warpnix Navigator — Private — {title}")
+        if not p_url.is_focus():
+            p_url.set_text(uri)
+        p_back.set_sensitive(webview.can_go_back())
+        p_forward.set_sensitive(webview.can_go_forward())
+
+    def p_close_tab(_btn, scrolled_window):
+        page_num = p_notebook.page_num(scrolled_window)
+        if page_num == -1:
+            return
+        for wv, tab in list(p_map.items()):
+            if tab == scrolled_window:
+                del p_map[wv]
+                break
+        p_notebook.remove_page(page_num)
+        if p_notebook.get_n_pages() == 0:
+            private_window.destroy()
+
+    def p_new_tab(url=None):
+        try:
+            data_manager = WebKit2.WebsiteDataManager(ephemeral=True)
+            context = WebKit2.WebContext.new_with_website_data_manager(data_manager)
+        except Exception:
+            try:
+                context = WebKit2.WebContext.new_ephemeral()
+            except Exception:
+                context = WebKit2.WebContext.get_default()
+        try:
+            context.set_cache_model(WebKit2.CacheModel.WEB_BROWSER)
+        except Exception:
+            pass
+        try:
+            context.connect("download-started", on_download_started)
+        except Exception:
+            pass
+
+        settings = WebKit2.Settings()
+        apply_webkit_settings(settings)
+        webview = WebKit2.WebView.new_with_context(context)
+        webview.set_settings(settings)
+        webview._private = True
+        try:
+            apply_adblock_to_webview(webview)
+        except Exception:
+            pass
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(webview)
+        tab_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        label = Gtk.Label(label="Private Tab")
+        label.set_xalign(0)
+        label.set_hexpand(True)
+        label.set_ellipsize(3)
+        label.set_max_width_chars(22)
+        close_btn = Gtk.Button.new_from_icon_name("window-close", Gtk.IconSize.MENU)
+        close_btn.set_relief(Gtk.ReliefStyle.NONE)
+        close_btn.connect("clicked", p_close_tab, scrolled)
+        tab_box.pack_start(label, True, True, 4)
+        tab_box.pack_start(close_btn, False, False, 0)
+        tab_box.show_all()
+
+        idx = p_notebook.append_page(scrolled, tab_box)
+        p_map[webview] = scrolled
+        p_notebook.show_all()
+
+        def update_title(*_args):
+            label.set_text(webview.get_title() or "Private Tab")
+            p_update(webview)
+        webview.connect("notify::title", update_title)
+        webview.connect("notify::uri", update_title)
+        webview.connect("load-failed", on_webview_load_failed)
+        def deny(_wv, req):
+            req.deny()
+            return True
+        webview.connect("permission-request", deny)
+        def on_create(_wv, nav):
+            try:
+                req = nav.get_request()
+                uri = req.get_uri() if req else ""
+                if uri and nav.is_user_gesture():
+                    p_new_tab(uri)
+            except Exception:
+                pass
+            return None
+        webview.connect("create", on_create)
+
+        if url:
+            webview.load_uri(url)
+        else:
+            load_home_in(webview)
+        p_notebook.set_current_page(idx)
+        p_url.grab_focus()
+
+    def p_go(_entry):
+        text = p_url.get_text().strip()
+        if not text:
+            return
+        browser = p_current()
+        if not browser:
+            return
+        if " " in text or "." not in text:
+            text = search_engines.get(app_preferences.get("search_engine", "Qwant"), search_engines["Qwant"]) + quote_plus(text)
+        elif not text.startswith(("http://", "https://", "file://", "about:")):
+            text = "https://" + text
+        browser.load_uri(text)
+
+    p_url.connect("activate", p_go)
+    p_back.connect("clicked", lambda *_: p_current() and p_current().go_back())
+    p_forward.connect("clicked", lambda *_: p_current() and p_current().go_forward())
+    def p_reload_clicked(*_args):
+        browser = p_current()
+        if not browser:
+            return
+        try:
+            if browser.is_loading():
+                browser.stop_loading()
+                return
+        except Exception:
+            pass
+        uri = browser.get_uri() or ""
+        if not uri or uri.startswith("file://"):
+            load_home_in(browser)
+        else:
+            browser.reload()
+
+    p_reload.connect("clicked", p_reload_clicked)
+    p_home.connect("clicked", lambda *_: p_current() and load_home_in(p_current()))
+    p_new.connect("clicked", lambda *_: p_new_tab())
+    p_notebook.connect("switch-page", lambda _n, _p, _i: GLib.idle_add(lambda: (p_update(p_current()) if p_current() else None, False)[1]))
+
+    p_new_tab()
+    private_window.show_all()
+    private_windows.append(private_window)
+    private_window.connect("destroy", lambda *_: private_windows.remove(private_window) if private_window in private_windows else None)
+
+
 def handle_shortcuts(
     widget,
     event
@@ -5462,6 +7753,23 @@ def handle_shortcuts(
     alt_pressed = bool(
         event.state & Gdk.ModifierType.MOD1_MASK
     )
+
+    if event.keyval == Gdk.KEY_F11:
+        toggle_fullscreen()
+        return True
+
+    if event.keyval == Gdk.KEY_Escape:
+        if find_bar and find_bar.get_visible():
+            hide_find_bar()
+            return True
+        browser = get_current_browser()
+        if browser:
+            try:
+                if browser.is_loading():
+                    browser.stop_loading()
+                    return True
+            except Exception:
+                pass
 
     if ctrl_pressed:
 
@@ -5479,6 +7787,56 @@ def handle_shortcuts(
         if event.keyval == Gdk.KEY_l:
             url_entry.grab_focus()
             url_entry.select_region(0, -1)
+            return True
+
+        elif event.keyval == Gdk.KEY_f:
+            show_find_bar()
+            return True
+
+        elif event.keyval == Gdk.KEY_d:
+            bookmark_current_page()
+            return True
+
+        elif event.keyval == Gdk.KEY_j:
+            show_downloads_window()
+            return True
+
+        elif event.keyval == Gdk.KEY_p:
+            print_current_page()
+            return True
+
+        elif event.keyval == Gdk.KEY_u:
+            view_page_source()
+            return True
+
+        elif event.keyval == Gdk.KEY_m and bool(
+            event.state & Gdk.ModifierType.SHIFT_MASK
+        ):
+            toggle_mute_current_tab()
+            return True
+
+        elif event.keyval == Gdk.KEY_Delete and bool(
+            event.state & Gdk.ModifierType.SHIFT_MASK
+        ):
+            show_clear_data_dialog(window)
+            return True
+
+        elif event.keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+            adjust_zoom(0.1)
+            return True
+
+        elif event.keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+            adjust_zoom(-0.1)
+            return True
+
+        elif event.keyval in (Gdk.KEY_0, Gdk.KEY_KP_0):
+            reset_zoom()
+            return True
+
+        elif event.keyval == Gdk.KEY_n and bool(
+            event.state & Gdk.ModifierType.SHIFT_MASK
+        ):
+            open_private_window()
             return True
 
         elif event.keyval == Gdk.KEY_t and bool(
@@ -5544,13 +7902,24 @@ else:
 
 initialize_adblock()
 
-create_new_tab()
+try:
+    _default_context = WebKit2.WebContext.get_default()
+    _default_context.connect("download-started", on_download_started)
+except Exception:
+    pass
+
+if app_preferences.get("restore_session"):
+    restore_session_tabs()
+
+if notebook.get_n_pages() == 0:
+    create_new_tab()
 
 window.add(
     main_layout
 )
 
-window.show_all()
+if not start_startup_splash():
+    window.show_all()
 
 Gtk.main()
 
